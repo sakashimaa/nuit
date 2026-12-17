@@ -523,15 +523,28 @@ impl Workspace {
             }
             Command::Up(1) => window.dispatch_action(Box::new(MoveUp), cx),
             Command::Down(1) => window.dispatch_action(Box::new(MoveDown), cx),
-            Command::Up(count) | Command::Down(count) => {
+            Command::Up(_) | Command::Down(_) | Command::ScrollUp | Command::ScrollDown => {
+                let mut scroll = None;
+                let count = match command {
+                    Command::Up(count) | Command::Down(count) => count,
+                    _ => {
+                        let Some(height) = state.line_height().filter(|h| *h > px(0.)) else {
+                            return;
+                        };
+
+                        let rows = (state.input_bounds().size.height / height) as usize;
+                        scroll = Some((rows, f64::from(f32::from(height))));
+                        self.vim.scroll_distance(rows)
+                    }
+                };
+
                 let map = state.display_map();
                 let current = map.buffer_line_to_display_row(row);
-                let target = if matches!(command, Command::Up(_)) {
+                let total = map.display_row_count();
+                let target = if matches!(command, Command::Up(_) | Command::ScrollUp) {
                     current.saturating_sub(count)
                 } else {
-                    current
-                        .saturating_add(count)
-                        .min(map.display_row_count().saturating_sub(1))
+                    current.saturating_add(count).min(total.saturating_sub(1))
                 };
 
                 if target != current {
@@ -539,6 +552,15 @@ impl Workspace {
                     let column = state.cursor_position().character;
 
                     self.editor.update(cx, |state, cx| {
+                        if let Some((rows, height)) = scroll {
+                            /* Move the viewport before GPUI reveals the caret. Stop at
+                            the last page instead of scrolling into bottom padding. */
+                            let delta = (current as f64 - target as f64) * height;
+                            let remaining =
+                                total.saturating_sub(rows) as f64 * height + state.scroll_y_f64();
+                            state.scroll_by_y_f64(delta.max(-remaining.max(0.)), cx);
+                        }
+
                         state.set_cursor_position(Position::new(line as u32, column), window, cx);
                     });
                 }

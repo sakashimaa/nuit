@@ -26,6 +26,7 @@ impl Mode {
 pub struct Vim {
     pub mode: Mode,
     pub pending: Pending,
+    scroll_rows: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,6 +51,8 @@ pub enum Command {
     Left,
     Down(usize),
     Up(usize),
+    ScrollDown,
+    ScrollUp,
     Right,
     LineStart,
     LineEnd,
@@ -63,6 +66,10 @@ pub enum Command {
 }
 
 impl Vim {
+    pub fn scroll_distance(&self, viewport_rows: usize) -> usize {
+        self.scroll_rows.unwrap_or(viewport_rows / 2).max(1)
+    }
+
     pub fn is_save(stroke: &Keystroke) -> bool {
         stroke.modifiers == Modifiers::control() && matches!(stroke.key.as_str(), "s" | "ы" | "Ы")
     }
@@ -121,6 +128,18 @@ impl Vim {
         }
 
         if mods.control {
+            if matches!(key, "d" | "u") {
+                if let Pending::Count(rows) = pending {
+                    self.scroll_rows = Some(rows);
+                }
+
+                return if key == "d" {
+                    Command::ScrollDown
+                } else {
+                    Command::ScrollUp
+                };
+            }
+
             return match (self.mode, key) {
                 (Mode::Normal, "r") => Command::Redo,
                 (Mode::Normal, "c") => Command::Pass,
@@ -353,6 +372,43 @@ mod tests {
         assert_eq!(press(&mut vim, "w"), Command::Edit(Edit::ChangeInnerWord));
         assert_eq!(vim.mode, Mode::Insert);
         assert_eq!(press(&mut vim, "d"), Command::Pass);
+    }
+
+    #[test]
+    fn half_page_shortcuts_keep_visual_anchor_and_pass_through_insert() {
+        let mut vim = Vim::default();
+        for mode in [Mode::Normal, Mode::Visual { anchor: 3 }] {
+            vim.mode = mode;
+            for key in ["ctrl-d", "ctrl-в", "ctrl-В"] {
+                assert_eq!(press(&mut vim, key), Command::ScrollDown);
+            }
+
+            for key in ["ctrl-u", "ctrl-г", "ctrl-Г"] {
+                assert_eq!(press(&mut vim, key), Command::ScrollUp);
+            }
+            assert_eq!(vim.mode, mode);
+            assert_eq!(vim.pending, Pending::None);
+        }
+
+        vim.mode = Mode::Insert;
+        assert_eq!(press(&mut vim, "ctrl-d"), Command::Pass);
+        assert_eq!(press(&mut vim, "ctrl-u"), Command::Pass);
+    }
+
+    #[test]
+    fn scroll_uses_half_the_viewport_until_a_count_sets_the_step() {
+        let mut vim = Vim::default();
+        assert_eq!(vim.scroll_distance(1), 1);
+        assert_eq!(vim.scroll_distance(27), 13);
+        assert_eq!(vim.scroll_distance(40), 20);
+
+        press(&mut vim, "5");
+        assert_eq!(press(&mut vim, "ctrl-d"), Command::ScrollDown);
+        assert_eq!(vim.scroll_distance(40), 5);
+        assert_eq!(press(&mut vim, "ctrl-u"), Command::ScrollUp);
+        assert_eq!(vim.scroll_distance(40), 5);
+        assert_eq!(press(&mut vim, "j"), Command::Down(1));
+        assert_eq!(press(&mut vim, "u"), Command::Undo);
     }
 
     #[test]
