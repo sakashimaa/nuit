@@ -1,4 +1,12 @@
-use std::{collections::HashSet, env, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    env, io,
+    ops::Range,
+    path::PathBuf,
+};
+
+mod tree;
+use tree::{Kind, Row, Tree, read_children};
 
 use gpui_kit::{
     App, AppContext, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
@@ -36,65 +44,11 @@ impl Command {
     }
 }
 
-struct Listing {
-    folder: SharedString,
-    files: Arc<Vec<(Document, SharedString)>>,
-}
-
-impl Listing {
-    fn read(path: &Path) -> io::Result<Self> {
-        let mut files = Vec::new();
-
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let file = Document::File(entry.path());
-                let name = file.name();
-                files.push((file, name));
-            }
-        }
-
-        files.sort_by_cached_key(|(_, name)| name.to_lowercase());
-        let folder = path.file_name().unwrap_or(path.as_os_str());
-
-        Ok(Self {
-            folder: folder.to_string_lossy().into_owned().into(),
-            files: files.into(),
-        })
-    }
-
-    fn include_drafts(&mut self, dirty: &HashSet<Document>) {
-        for file in dirty {
-            if let Document::File(path) = file
-                && !self.files.iter().any(|(listed, _)| listed == file)
-            {
-                Arc::make_mut(&mut self.files)
-                    .push((file.clone(), path.to_string_lossy().into_owned().into()));
-            }
-        }
-
-        let scratch = self
-            .files
-            .iter()
-            .position(|(file, _)| *file == Document::Scratch);
-        match (scratch, dirty.contains(&Document::Scratch)) {
-            (Some(index), false) => {
-                Arc::make_mut(&mut self.files).remove(index);
-            }
-            (None, true) => {
-                Arc::make_mut(&mut self.files)
-                    .push((Document::Scratch, "scratch.ts  ·  In memory".into()));
-            }
-            _ => {}
-        }
-    }
-}
-
 pub struct Sidebar {
     focus: FocusHandle,
-    listing: Option<io::Result<Listing>>,
-    dirty: Arc<HashSet<Document>>,
-    selected: usize,
+    listing: Option<io::Result<Tree>>,
+    dirty: HashSet<Document>,
+    loading: HashMap<PathBuf, Task<()>>,
     message: Option<SharedString>,
     scroll: UniformListScrollHandle,
     _load: Task<()>,
@@ -108,24 +62,26 @@ impl Focusable for Sidebar {
 
 impl Sidebar {
     pub fn new(active: Document, dirty: HashSet<Document>, cx: &mut Context<Self>) -> Self {
-        let read =
-            cx.background_spawn(
-                async move { env::current_dir().and_then(|path| Listing::read(&path)) },
-            );
+        let read = cx.background_spawn(async move {
+            env::current_dir()
+                .and_then(|path| Tree::read(&path, &active))
+                .map(|tree| (tree, active))
+        });
 
         let load = cx.spawn(async move |this, cx| {
-            let mut listing = read.await;
+            let result = read.await;
             let _ = this.update(cx, |sidebar, cx| {
-                if let Ok(listing) = &mut listing {
-                    listing.include_drafts(&sidebar.dirty);
-                    if let Some(index) = listing.files.iter().position(|(file, _)| *file == active)
-                    {
-                        sidebar.selected = index;
-                        sidebar.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                sidebar.listing = Some(result.map(|(mut tree, active)| {
+                    tree.include_drafts(&sidebar.dirty);
+                    tree.select_file(&active);
+                    if tree.len() > 0 {
+                        sidebar
+                            .scroll
+                            .scroll_to_item(tree.selected, ScrollStrategy::Center);
                     }
-                }
 
-                sidebar.listing = Some(listing);
+                    tree
+                }));
                 cx.notify();
             });
         });
@@ -133,8 +89,8 @@ impl Sidebar {
         Self {
             focus: cx.focus_handle(),
             listing: None,
-            dirty: Arc::new(dirty),
-            selected: 0,
+            dirty,
+            loading: HashMap::new(),
             message: None,
             scroll: UniformListScrollHandle::new(),
             _load: load,
@@ -142,10 +98,9 @@ impl Sidebar {
     }
 
     pub fn set_dirty(&mut self, dirty: HashSet<Document>, cx: &mut Context<Self>) {
-        self.dirty = Arc::new(dirty);
-        if let Some(Ok(listing)) = &mut self.listing {
-            listing.include_drafts(&self.dirty);
-            self.selected = self.selected.min(listing.files.len().saturating_sub(1));
+        self.dirty = dirty;
+        if let Some(Ok(tree)) = &mut self.listing {
+            tree.include_drafts(&self.dirty);
         }
 
         cx.notify();
@@ -155,30 +110,83 @@ impl Sidebar {
         key.modifiers == Modifiers::control() && matches!(key.key.as_str(), "b" | "и" | "И")
     }
 
-    pub fn selected(&self) -> Option<Document> {
-        let listing = self.listing.as_ref()?.as_ref().ok()?;
-        listing
-            .files
-            .get(self.selected)
-            .map(|(file, _)| file.clone())
+    pub fn activate_selected(&mut self, cx: &mut Context<Self>) -> Option<Document> {
+        let tree = self.listing.as_mut()?.as_mut().ok()?;
+        let row = tree.row(tree.selected)?;
+        let (path, expanded) = match &row.kind {
+            Kind::File(document) => return Some(document.clone()),
+            Kind::Folder { path, expanded } => (path, *expanded),
+        };
+
+        self.message = None;
+        cx.notify();
+
+        if expanded {
+            self.loading.retain(|dir, _| !dir.starts_with(path));
+            tree.collapse_selected();
+            tree.include_drafts(&self.dirty);
+            self.scroll
+                .scroll_to_item(tree.selected, ScrollStrategy::Nearest);
+            return None;
+        }
+
+        /* Enter again cancels a pending expansion, including on slow drives. */
+        if self.loading.remove(path).is_some() {
+            return None;
+        }
+
+        let dir = path.clone();
+        let depth = row.depth + 1;
+        let read = cx.background_spawn(async move {
+            let result = read_children(&dir, depth);
+            (dir, result)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let (dir, result) = read.await;
+            let _ = this.update(cx, |sidebar, cx| {
+                sidebar.loading.remove(&dir);
+                let Some(Ok(tree)) = &mut sidebar.listing else {
+                    return;
+                };
+                let Some(index) = tree.folder_index(&dir) else {
+                    return;
+                };
+
+                match result {
+                    Ok(children) => {
+                        tree.expand(index, children);
+                        tree.include_drafts(&sidebar.dirty);
+                        sidebar
+                            .scroll
+                            .scroll_to_item(tree.selected, ScrollStrategy::Nearest);
+                    }
+                    Err(error) => {
+                        sidebar.message = Some(format!("Cannot open folder. {error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.loading.insert(path.clone(), task);
+        None
     }
 
     pub fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some(Ok(listing)) = &self.listing else {
+        let Some(Ok(tree)) = &mut self.listing else {
             return;
         };
-        if listing.files.is_empty() {
+        if tree.len() == 0 {
             return;
         }
 
-        self.selected = if down {
-            (self.selected + 1).min(listing.files.len() - 1)
+        tree.selected = if down {
+            (tree.selected + 1).min(tree.len() - 1)
         } else {
-            self.selected.saturating_sub(1)
+            tree.selected.saturating_sub(1)
         };
 
         self.scroll
-            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            .scroll_to_item(tree.selected, ScrollStrategy::Nearest);
         self.set_message(None, cx);
     }
 
@@ -201,10 +209,68 @@ impl Sidebar {
     }
 }
 
+impl Sidebar {
+    fn render_row(&self, row: &Row, selected: bool, focused: bool) -> impl IntoElement + use<> {
+        let (background, border, icon) = match (selected, focused) {
+            (true, true) => (0x253349, 0x496185, 0xa2c4fa),
+            (true, false) => (0x222834, 0x343e50, 0xabbad0),
+            _ => (0x191c24, 0x191c24, 0x8996ab),
+        };
+
+        let indent = 14. * row.depth.min(7) as f32;
+        let mut line = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .bg(rgb(background))
+            .border_1()
+            .border_color(rgb(border))
+            .rounded(px(4.))
+            .h(px(ROW_HEIGHT))
+            .pr(px(12.))
+            .gap(px(6.));
+
+        match &row.kind {
+            Kind::Folder { expanded, .. } => {
+                let (arrow, folder) = if *expanded {
+                    (IconName::ChevronDown, IconName::FolderOpen)
+                } else {
+                    (IconName::ChevronRight, IconName::Folder)
+                };
+
+                line = line
+                    .pl(px(11. + indent))
+                    .child(Icon::new(arrow).size(px(12.)).text_color(rgb(icon)))
+                    .child(Icon::new(folder).size(px(15.)).text_color(rgb(0x94baff)));
+            }
+            Kind::File(_) => {
+                line = line.pl(px(29. + indent)).child(
+                    Icon::new(IconName::FileText)
+                        .size(px(15.))
+                        .text_color(rgb(icon)),
+                );
+            }
+        }
+
+        line = line.child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_ellipsis_middle()
+                .child(row.name.clone()),
+        );
+        match &row.kind {
+            Kind::File(file) if self.dirty.contains(file) => line.child(dirty_dot()),
+            Kind::Folder { path, .. } if self.loading.contains_key(path) => line.child("…"),
+            _ => line,
+        }
+    }
+}
+
 impl Render for Sidebar {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let selected = self.selected;
 
         let panel = div()
             .track_focus(&self.focus)
@@ -241,8 +307,6 @@ impl Render for Sidebar {
             None => return panel.child(div().p_4().child("Loading…")),
         };
 
-        let files = listing.files.clone();
-        let dirty = self.dirty.clone();
         let panel = panel.child(
             div()
                 .flex()
@@ -268,11 +332,11 @@ impl Render for Sidebar {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(0x9ca7ba))
-                        .child(files.len().to_string()),
+                        .child(listing.len().to_string()),
                 ),
         );
 
-        if files.is_empty() {
+        if listing.len() == 0 {
             return panel.child(
                 div()
                     .px_4()
@@ -284,45 +348,21 @@ impl Render for Sidebar {
 
         panel
             .child(
-                uniform_list("files", files.len(), move |range, _, _| {
-                    range
-                        .map(|index| {
-                            let (file, name) = &files[index];
-                            let (background, border, icon) = match (index == selected, focused) {
-                                (true, true) => (0x253349, 0x496185, 0xa2c4fa),
-                                (true, false) => (0x222834, 0x343e50, 0xabbad0),
-                                _ => (0x191c24, 0x191c24, 0x8996ab),
-                            };
-
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .bg(rgb(background))
-                                .border_1()
-                                .border_color(rgb(border))
-                                .rounded(px(4.))
-                                .h(px(ROW_HEIGHT))
-                                .pl(px(29.))
-                                .pr(px(12.))
-                                .gap(px(8.))
-                                .child(
-                                    Icon::new(IconName::FileText)
-                                        .size(px(14.))
-                                        .text_color(rgb(icon)),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_ellipsis_middle()
-                                        .child(name.clone()),
-                                )
-                                .children(dirty.contains(file).then(dirty_dot))
-                        })
-                        .collect()
-                })
+                uniform_list(
+                    "files",
+                    listing.len(),
+                    cx.processor(move |sidebar, range: Range<usize>, _, _| {
+                        let Some(Ok(tree)) = &sidebar.listing else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|index| {
+                                let row = tree.row(index)?;
+                                Some(sidebar.render_row(row, index == tree.selected, focused))
+                            })
+                            .collect()
+                    }),
+                )
                 .track_scroll(&self.scroll)
                 .flex_1()
                 .min_h_0()
@@ -359,47 +399,6 @@ mod tests {
         for key in ["b", "alt-b", "ctrl-shift-b", "ctrl-alt-b", "ctrl-v"] {
             assert!(!Sidebar::is_toggle(&Keystroke::parse(key).unwrap()));
         }
-    }
-
-    #[test]
-    fn listing_contains_only_sorted_top_level_files() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let listing = Listing::read(root).unwrap();
-
-        let files = &listing.files;
-        assert!(files.iter().any(|(_, name)| name.as_str() == "Cargo.toml"));
-        assert!(
-            files
-                .iter()
-                .all(|(_, name)| root.join(name.as_str()).is_file())
-        );
-        assert!(files.is_sorted_by_key(|(_, name)| name.to_lowercase()));
-    }
-
-    #[test]
-    fn drafts_stay_accessible_without_duplicating_local_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.ts");
-        fs::write(&path, "text").unwrap();
-
-        let mut listing = Listing::read(dir.path()).unwrap();
-        let dirty = HashSet::from([
-            Document::File(path),
-            Document::File(dir.path().join("other/file.ts")),
-            Document::Scratch,
-        ]);
-        listing.include_drafts(&dirty);
-        listing.include_drafts(&dirty);
-        assert_eq!(listing.files.len(), 3);
-        assert_eq!(listing.files[2].0, Document::Scratch);
-
-        listing.include_drafts(&HashSet::new());
-        assert!(
-            listing
-                .files
-                .iter()
-                .all(|(file, _)| *file != Document::Scratch)
-        );
     }
 
     #[test]

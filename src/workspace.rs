@@ -308,7 +308,7 @@ impl Workspace {
         let Some(sidebar) = &self.sidebar else {
             return;
         };
-        let Some(document) = sidebar.read(cx).selected() else {
+        let Some(document) = sidebar.update(cx, |sidebar, cx| sidebar.activate_selected(cx)) else {
             return;
         };
 
@@ -578,7 +578,7 @@ impl Workspace {
             _ if browsing => (
                 "FILES",
                 NORMAL,
-                "jk  Move     Enter  Open     Ctrl+1  Editor",
+                "jk  Move     Enter  Open / Toggle     Ctrl+1  Editor",
             ),
             Mode::Normal => ("NORMAL", NORMAL, "hjkl  Move     i  Insert     v  Visual"),
             Mode::Visual { .. } => ("VISUAL", VISUAL, "y  Copy     Esc  Normal"),
