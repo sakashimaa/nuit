@@ -1,4 +1,4 @@
-use gpui_kit::Keystroke;
+use gpui_kit::{Keystroke, Modifiers};
 
 mod edit;
 pub use edit::Edit;
@@ -26,6 +26,7 @@ impl Mode {
 pub struct Vim {
     pub mode: Mode,
     pub pending: Pending,
+    scroll_rows: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub enum Pending {
     Change,
     ChangeInner,
     Count(usize),
+    Colon,
+    Write,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +51,8 @@ pub enum Command {
     Left,
     Down(usize),
     Up(usize),
+    ScrollDown,
+    ScrollUp,
     Right,
     LineStart,
     LineEnd,
@@ -55,11 +60,20 @@ pub enum Command {
     LastLine,
     Undo,
     Redo,
+    Save,
     Edit(Edit),
     Yank { anchor: usize },
 }
 
 impl Vim {
+    pub fn scroll_distance(&self, viewport_rows: usize) -> usize {
+        self.scroll_rows.unwrap_or(viewport_rows / 2).max(1)
+    }
+
+    pub fn is_save(stroke: &Keystroke) -> bool {
+        stroke.modifiers == Modifiers::control() && matches!(stroke.key.as_str(), "s" | "ы" | "Ы")
+    }
+
     pub fn handle(&mut self, stroke: &Keystroke, cursor: usize) -> Command {
         let key = stroke.key.as_str();
 
@@ -114,6 +128,18 @@ impl Vim {
         }
 
         if mods.control {
+            if matches!(key, "d" | "u") {
+                if let Pending::Count(rows) = pending {
+                    self.scroll_rows = Some(rows);
+                }
+
+                return if key == "d" {
+                    Command::ScrollDown
+                } else {
+                    Command::ScrollUp
+                };
+            }
+
             return match (self.mode, key) {
                 (Mode::Normal, "r") => Command::Redo,
                 (Mode::Normal, "c") => Command::Pass,
@@ -157,6 +183,10 @@ impl Vim {
             }
             ("g", true) => Command::LastLine,
             _ if self.mode != Mode::Normal => Command::Consume,
+            (":" | "Ж", _) | (";" | "ж", true) => {
+                self.pending = Pending::Colon;
+                Command::Consume
+            }
             ("d", false) => {
                 self.pending = Pending::Delete {
                     cyrillic: matches!(stroke.key.as_str(), "в" | "В"),
@@ -190,6 +220,15 @@ impl Vim {
 
     fn complete(&mut self, pending: Pending, key: &str, shift: bool) -> Command {
         match (pending, key, shift) {
+            (Pending::Colon, "w", false) => {
+                self.pending = Pending::Write;
+                Command::Consume
+            }
+            (Pending::Write, "backspace", false) => {
+                self.pending = Pending::Colon;
+                Command::Consume
+            }
+            (Pending::Write, "enter", false) => Command::Save,
             (Pending::G, "g", false) => Command::FirstLine,
             (Pending::Delete { .. }, "d", false) => Command::Edit(Edit::DeleteLine),
             (Pending::Delete { .. }, "w", false) => Command::Edit(Edit::DeleteWord),
@@ -229,6 +268,49 @@ mod tests {
         assert_eq!(press(&mut vim, "escape"), Command::Left);
         assert_eq!(press(&mut vim, "h"), Command::Left);
         assert_eq!(vim.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn save_shortcut_requires_control_in_either_layout() {
+        for key in ["ctrl-s", "ctrl-ы", "ctrl-Ы"] {
+            assert!(Vim::is_save(&Keystroke::parse(key).unwrap()));
+        }
+
+        for key in ["s", "ы", "ctrl-shift-s", "alt-s"] {
+            assert!(!Vim::is_save(&Keystroke::parse(key).unwrap()));
+        }
+    }
+
+    #[test]
+    fn write_requires_enter_and_never_intercepts_insert_text() {
+        let mut vim = Vim::default();
+        for (colon, w) in [(":", "w"), ("shift-;", "w"), ("Ж", "ц"), (":", "Ц")] {
+            assert_eq!(press(&mut vim, colon), Command::Consume);
+            assert_eq!(press(&mut vim, w), Command::Consume);
+            assert_eq!(vim.pending, Pending::Write);
+            assert_eq!(press(&mut vim, "enter"), Command::Save);
+            assert_eq!(vim, Vim::default());
+        }
+
+        for key in [
+            ":",
+            "w",
+            "backspace",
+            "w",
+            "escape",
+            "enter",
+            ":",
+            "q",
+            "enter",
+        ] {
+            assert_eq!(press(&mut vim, key), Command::Consume);
+        }
+        assert_eq!(vim, Vim::default());
+
+        press(&mut vim, "i");
+        for key in [":", "w", "enter"] {
+            assert_eq!(press(&mut vim, key), Command::Pass);
+        }
     }
 
     #[test]
@@ -290,6 +372,43 @@ mod tests {
         assert_eq!(press(&mut vim, "w"), Command::Edit(Edit::ChangeInnerWord));
         assert_eq!(vim.mode, Mode::Insert);
         assert_eq!(press(&mut vim, "d"), Command::Pass);
+    }
+
+    #[test]
+    fn half_page_shortcuts_keep_visual_anchor_and_pass_through_insert() {
+        let mut vim = Vim::default();
+        for mode in [Mode::Normal, Mode::Visual { anchor: 3 }] {
+            vim.mode = mode;
+            for key in ["ctrl-d", "ctrl-в", "ctrl-В"] {
+                assert_eq!(press(&mut vim, key), Command::ScrollDown);
+            }
+
+            for key in ["ctrl-u", "ctrl-г", "ctrl-Г"] {
+                assert_eq!(press(&mut vim, key), Command::ScrollUp);
+            }
+            assert_eq!(vim.mode, mode);
+            assert_eq!(vim.pending, Pending::None);
+        }
+
+        vim.mode = Mode::Insert;
+        assert_eq!(press(&mut vim, "ctrl-d"), Command::Pass);
+        assert_eq!(press(&mut vim, "ctrl-u"), Command::Pass);
+    }
+
+    #[test]
+    fn scroll_uses_half_the_viewport_until_a_count_sets_the_step() {
+        let mut vim = Vim::default();
+        assert_eq!(vim.scroll_distance(1), 1);
+        assert_eq!(vim.scroll_distance(27), 13);
+        assert_eq!(vim.scroll_distance(40), 20);
+
+        press(&mut vim, "5");
+        assert_eq!(press(&mut vim, "ctrl-d"), Command::ScrollDown);
+        assert_eq!(vim.scroll_distance(40), 5);
+        assert_eq!(press(&mut vim, "ctrl-u"), Command::ScrollUp);
+        assert_eq!(vim.scroll_distance(40), 5);
+        assert_eq!(press(&mut vim, "j"), Command::Down(1));
+        assert_eq!(press(&mut vim, "u"), Command::Undo);
     }
 
     #[test]

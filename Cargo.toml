@@ -11,6 +11,7 @@ gpui-kit = { version = "1.0", default-features = false, features = [
     "assets",
     "tree-sitter-typescript",
 ] }
+tempfile = "3"
 unicode-segmentation = "1"
 
 [target.'cfg(windows)'.build-dependencies]
