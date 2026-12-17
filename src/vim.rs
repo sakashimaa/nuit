@@ -1,5 +1,8 @@
 use gpui_kit::Keystroke;
 
+mod edit;
+pub use edit::Edit;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -22,7 +25,20 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Vim {
     pub mode: Mode,
-    pub pending_g: bool,
+    pub pending: Pending,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pending {
+    #[default]
+    None,
+    G,
+    Delete {
+        cyrillic: bool,
+    },
+    Change,
+    ChangeInner,
+    Count(usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,8 +46,8 @@ pub enum Command {
     Pass,
     Consume,
     Left,
-    Down,
-    Up,
+    Down(usize),
+    Up(usize),
     Right,
     LineStart,
     LineEnd,
@@ -39,6 +55,7 @@ pub enum Command {
     LastLine,
     Undo,
     Redo,
+    Edit(Edit),
     Yank { anchor: usize },
 }
 
@@ -75,10 +92,12 @@ impl Vim {
             "с" | "С" => "c",
             "м" | "М" => "v",
             "н" | "Н" => "y",
+            "в" | "В" => "d",
+            "ц" | "Ц" => "w",
             _ => key,
         };
 
-        let pending_g = std::mem::take(&mut self.pending_g);
+        let pending = std::mem::take(&mut self.pending);
 
         if mods.alt || mods.function || (mods.control && mods.shift) {
             return Command::Consume;
@@ -102,25 +121,52 @@ impl Vim {
             };
         }
 
+        let count = match pending {
+            Pending::None => 0,
+            Pending::Count(n) => n,
+            _ => return self.complete(pending, key, mods.shift),
+        };
+
+        if !mods.shift
+            && let [d @ b'0'..=b'9'] = key.as_bytes()
+        {
+            let digit = (d - b'0') as usize;
+            if count == 0 && digit == 0 {
+                return Command::LineStart;
+            }
+
+            self.pending = Pending::Count(count.saturating_mul(10).saturating_add(digit));
+            return Command::Consume;
+        }
+
         match (key, mods.shift) {
-            ("escape", false) if pending_g => Command::Consume,
+            ("j" | "down", false) => Command::Down(count.max(1)),
+            ("k" | "up", false) => Command::Up(count.max(1)),
+            _ if count > 0 => Command::Consume,
             ("escape" | "v", false) if matches!(self.mode, Mode::Visual { .. }) => {
                 self.mode = Mode::Normal;
                 Command::Consume
             }
             ("h" | "left", false) => Command::Left,
-            ("j" | "down", false) => Command::Down,
-            ("k" | "up", false) => Command::Up,
             ("l" | "right", false) => Command::Right,
-            ("0" | "home", false) => Command::LineStart,
+            ("home", false) => Command::LineStart,
             ("$" | "end", false) | ("4", true) => Command::LineEnd,
-            ("g", false) if pending_g => Command::FirstLine,
             ("g", false) => {
-                self.pending_g = true;
+                self.pending = Pending::G;
                 Command::Consume
             }
             ("g", true) => Command::LastLine,
             _ if self.mode != Mode::Normal => Command::Consume,
+            ("d", false) => {
+                self.pending = Pending::Delete {
+                    cyrillic: matches!(stroke.key.as_str(), "в" | "В"),
+                };
+                Command::Consume
+            }
+            ("c", false) => {
+                self.pending = Pending::Change;
+                Command::Consume
+            }
             ("v", false) => {
                 self.mode = Mode::Visual { anchor: cursor };
                 Command::Consume
@@ -138,6 +184,29 @@ impl Vim {
                 }
             }
             ("u", false) => Command::Undo,
+            _ => Command::Consume,
+        }
+    }
+
+    fn complete(&mut self, pending: Pending, key: &str, shift: bool) -> Command {
+        match (pending, key, shift) {
+            (Pending::G, "g", false) => Command::FirstLine,
+            (Pending::Delete { .. }, "d", false) => Command::Edit(Edit::DeleteLine),
+            (Pending::Delete { .. }, "w", false) => Command::Edit(Edit::DeleteWord),
+
+            /* Shift+4 produces a semicolon on a Russian Windows keyboard. */
+            (Pending::Delete { cyrillic: true }, ";", false)
+            | (Pending::Delete { .. }, "$" | "end", false)
+            | (Pending::Delete { .. }, "4", true) => Command::Edit(Edit::DeleteToEnd),
+
+            (Pending::Change, "i", false) => {
+                self.pending = Pending::ChangeInner;
+                Command::Consume
+            }
+            (Pending::ChangeInner, "w", false) => {
+                self.mode = Mode::Insert;
+                Command::Edit(Edit::ChangeInnerWord)
+            }
             _ => Command::Consume,
         }
     }
@@ -189,6 +258,59 @@ mod tests {
         assert_eq!(press(&mut vim, "g"), Command::FirstLine);
         assert_eq!(press(&mut vim, "shift-g"), Command::LastLine);
         assert_eq!(vim.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn delete_commands_are_consumed_in_normal_mode() {
+        let mut vim = Vim::default();
+        for (prefix, key, edit) in [
+            ("d", "d", Edit::DeleteLine),
+            ("d", "w", Edit::DeleteWord),
+            ("d", "$", Edit::DeleteToEnd),
+            ("d", "shift-4", Edit::DeleteToEnd),
+            ("в", "ц", Edit::DeleteWord),
+            ("в", ";", Edit::DeleteToEnd),
+        ] {
+            assert_eq!(press(&mut vim, prefix), Command::Consume);
+            assert_eq!(press(&mut vim, key), Command::Edit(edit));
+            assert_eq!(vim, Vim::default());
+        }
+    }
+
+    #[test]
+    fn change_enters_insert_only_after_the_complete_command() {
+        let mut vim = Vim::default();
+        for key in ["c", "i", "escape", "w", "d", "escape", "d", ";"] {
+            assert_eq!(press(&mut vim, key), Command::Consume);
+        }
+        assert_eq!(vim, Vim::default());
+
+        press(&mut vim, "c");
+        press(&mut vim, "i");
+        assert_eq!(press(&mut vim, "w"), Command::Edit(Edit::ChangeInnerWord));
+        assert_eq!(vim.mode, Mode::Insert);
+        assert_eq!(press(&mut vim, "d"), Command::Pass);
+    }
+
+    #[test]
+    fn counts_apply_to_one_vertical_motion_and_keep_zero_as_home() {
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut vim, "0"), Command::LineStart);
+        press(&mut vim, "5");
+        assert_eq!(press(&mut vim, "j"), Command::Down(5));
+        assert_eq!(press(&mut vim, "j"), Command::Down(1));
+
+        press(&mut vim, "1");
+        press(&mut vim, "0");
+        assert_eq!(press(&mut vim, "k"), Command::Up(10));
+
+        press(&mut vim, "v");
+        press(&mut vim, "5");
+        assert_eq!(press(&mut vim, "л"), Command::Up(5));
+        press(&mut vim, "3");
+        press(&mut vim, "escape");
+        assert_eq!(vim.mode, Mode::Visual { anchor: 7 });
+        assert_eq!(press(&mut vim, "k"), Command::Up(1));
     }
 
     #[test]

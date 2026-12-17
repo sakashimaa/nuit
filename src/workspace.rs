@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::{
     cursor, gutter,
-    vim::{Command, Mode, Vim},
+    vim::{Command, Mode, Pending, Vim},
 };
 
 const NORMAL: u32 = 0x94baff; /* thin (only INSERT mode) */
@@ -134,8 +134,28 @@ impl Workspace {
             Command::Right if offset < text.line_end_offset(row) => {
                 window.dispatch_action(Box::new(MoveRight), cx);
             }
-            Command::Up => window.dispatch_action(Box::new(MoveUp), cx),
-            Command::Down => window.dispatch_action(Box::new(MoveDown), cx),
+            Command::Up(1) => window.dispatch_action(Box::new(MoveUp), cx),
+            Command::Down(1) => window.dispatch_action(Box::new(MoveDown), cx),
+            Command::Up(count) | Command::Down(count) => {
+                let map = state.display_map();
+                let current = map.buffer_line_to_display_row(row);
+                let target = if matches!(command, Command::Up(_)) {
+                    current.saturating_sub(count)
+                } else {
+                    current
+                        .saturating_add(count)
+                        .min(map.display_row_count().saturating_sub(1))
+                };
+
+                if target != current {
+                    let line = map.display_row_to_buffer_line(target);
+                    let column = state.cursor_position().character;
+
+                    self.editor.update(cx, |state, cx| {
+                        state.set_cursor_position(Position::new(line as u32, column), window, cx);
+                    });
+                }
+            }
             Command::LineEnd => window.dispatch_action(Box::new(MoveEnd), cx),
             Command::LineStart | Command::FirstLine | Command::LastLine => {
                 let line = match command {
@@ -150,6 +170,10 @@ impl Workspace {
             }
             Command::Undo => window.dispatch_action(Box::new(Undo), cx),
             Command::Redo => window.dispatch_action(Box::new(Redo), cx),
+            Command::Edit(edit) => {
+                self.editor
+                    .update(cx, |state, cx| edit.apply(state, window, cx));
+            }
             Command::Yank { anchor } => {
                 let range = cursor::visual_range(text, anchor, offset);
 
@@ -168,10 +192,12 @@ impl Workspace {
             Mode::Insert => ("INSERT", 0x87dcc2, "Esc  Normal"),
         };
 
-        let hint = if self.vim.pending_g {
-            "g  First line     Esc  Cancel"
-        } else {
-            hint
+        let hint: gpui_kit::SharedString = match self.vim.pending {
+            Pending::None => hint.into(),
+            Pending::G => "g  First line     Esc  Cancel".into(),
+            Pending::Delete { .. } => "dd  Line     dw  Word     d$  To end".into(),
+            Pending::Change | Pending::ChangeInner => "ciw  Change word     Esc  Cancel".into(),
+            Pending::Count(n) => format!("{n}j  Down     {n}k  Up").into(),
         };
 
         div()
