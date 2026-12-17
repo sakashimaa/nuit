@@ -4,8 +4,25 @@ use gpui_kit::Keystroke;
 pub enum Mode {
     #[default]
     Normal,
-    PendingG,
+    Visual {
+        anchor: usize,
+    },
     Insert,
+}
+
+impl Mode {
+    pub fn visual_anchor(self) -> Option<usize> {
+        match self {
+            Self::Visual { anchor } => Some(anchor),
+            Self::Normal | Self::Insert => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Vim {
+    pub mode: Mode,
+    pub pending_g: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,10 +39,11 @@ pub enum Command {
     LastLine,
     Undo,
     Redo,
+    Yank { anchor: usize },
 }
 
-impl Mode {
-    pub fn handle(&mut self, stroke: &Keystroke) -> Command {
+impl Vim {
+    pub fn handle(&mut self, stroke: &Keystroke, cursor: usize) -> Command {
         let key = stroke.key.as_str();
 
         let mods = stroke.modifiers;
@@ -33,9 +51,9 @@ impl Mode {
             return Command::Pass;
         }
 
-        if *self == Self::Insert {
+        if self.mode == Mode::Insert {
             if key == "escape" {
-                *self = Self::Normal;
+                self.mode = Mode::Normal;
                 return Command::Left;
             }
 
@@ -43,7 +61,7 @@ impl Mode {
         }
 
         /* Windows reports layout-dependent key names. Keep the same physical
-         commands on ЙЦУКЕН without remapping any text in Insert mode. */
+        commands on ЙЦУКЕН without remapping any text in Insert mode. */
         let key = match key {
             "р" | "Р" => "h",
             "о" | "О" => "j",
@@ -55,21 +73,41 @@ impl Mode {
             "г" | "Г" => "u",
             "к" | "К" => "r",
             "с" | "С" => "c",
+            "м" | "М" => "v",
+            "н" | "Н" => "y",
             _ => key,
         };
 
-        let pending_g = *self == Self::PendingG;
-        *self = Self::Normal;
+        let pending_g = std::mem::take(&mut self.pending_g);
 
-        if mods.alt || mods.control || mods.function {
-            return match key {
-                "r" if mods.control && !mods.alt && !mods.shift => Command::Redo,
-                "c" if mods.control && !mods.alt && !mods.shift => Command::Pass,
+        if mods.alt || mods.function || (mods.control && mods.shift) {
+            return Command::Consume;
+        }
+
+        if let Mode::Visual { anchor } = self.mode
+            && matches!(
+                (key, mods.control, mods.shift),
+                ("y", false, false) | ("c", true, false)
+            )
+        {
+            self.mode = Mode::Normal;
+            return Command::Yank { anchor };
+        }
+
+        if mods.control {
+            return match (self.mode, key) {
+                (Mode::Normal, "r") => Command::Redo,
+                (Mode::Normal, "c") => Command::Pass,
                 _ => Command::Consume,
             };
         }
 
         match (key, mods.shift) {
+            ("escape", false) if pending_g => Command::Consume,
+            ("escape" | "v", false) if matches!(self.mode, Mode::Visual { .. }) => {
+                self.mode = Mode::Normal;
+                Command::Consume
+            }
             ("h" | "left", false) => Command::Left,
             ("j" | "down", false) => Command::Down,
             ("k" | "up", false) => Command::Up,
@@ -78,16 +116,21 @@ impl Mode {
             ("$" | "end", false) | ("4", true) => Command::LineEnd,
             ("g", false) if pending_g => Command::FirstLine,
             ("g", false) => {
-                *self = Self::PendingG;
+                self.pending_g = true;
                 Command::Consume
             }
             ("g", true) => Command::LastLine,
+            _ if self.mode != Mode::Normal => Command::Consume,
+            ("v", false) => {
+                self.mode = Mode::Visual { anchor: cursor };
+                Command::Consume
+            }
             ("i", false) => {
-                *self = Self::Insert;
+                self.mode = Mode::Insert;
                 Command::Consume
             }
             ("a", shift) => {
-                *self = Self::Insert;
+                self.mode = Mode::Insert;
                 if shift {
                     Command::LineEnd
                 } else {
@@ -104,47 +147,65 @@ impl Mode {
 mod tests {
     use super::*;
 
-    fn press(mode: &mut Mode, key: &'static str) -> Command {
-        mode.handle(&Keystroke::parse(key).unwrap())
+    fn press(vim: &mut Vim, key: &'static str) -> Command {
+        vim.handle(&Keystroke::parse(key).unwrap(), 7)
     }
 
     #[test]
     fn insert_passes_typing_until_escape() {
-        let mut mode = Mode::default();
-        assert_eq!(press(&mut mode, "i"), Command::Consume);
-        assert_eq!(press(&mut mode, "h"), Command::Pass);
-        assert_eq!(press(&mut mode, "enter"), Command::Pass);
-        assert_eq!(press(&mut mode, "escape"), Command::Left);
-        assert_eq!(press(&mut mode, "h"), Command::Left);
-        assert_eq!(mode, Mode::Normal);
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut vim, "i"), Command::Consume);
+        assert_eq!(press(&mut vim, "h"), Command::Pass);
+        assert_eq!(press(&mut vim, "enter"), Command::Pass);
+        assert_eq!(press(&mut vim, "escape"), Command::Left);
+        assert_eq!(press(&mut vim, "h"), Command::Left);
+        assert_eq!(vim.mode, Mode::Normal);
     }
 
     #[test]
     fn normal_blocks_unmapped_edits() {
-        let mut mode = Mode::default();
+        let mut vim = Vim::default();
         for key in ["x", "enter", "backspace", "delete", "ctrl-v", "tab"] {
-            assert_eq!(press(&mut mode, key), Command::Consume);
+            assert_eq!(press(&mut vim, key), Command::Consume);
         }
-        assert_eq!(press(&mut mode, "alt-f4"), Command::Pass);
+        assert_eq!(press(&mut vim, "alt-f4"), Command::Pass);
     }
 
     #[test]
     fn russian_layout_only_maps_commands_in_normal_mode() {
-        let mut mode = Mode::default();
-        assert_eq!(press(&mut mode, "Р"), Command::Left);
-        assert_eq!(press(&mut mode, "shift-п"), Command::LastLine);
-        assert_eq!(press(&mut mode, "ш"), Command::Consume);
-        assert_eq!(press(&mut mode, "р"), Command::Pass);
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut vim, "Р"), Command::Left);
+        assert_eq!(press(&mut vim, "shift-п"), Command::LastLine);
+        assert_eq!(press(&mut vim, "ш"), Command::Consume);
+        assert_eq!(press(&mut vim, "р"), Command::Pass);
     }
 
     #[test]
     fn g_requires_two_consecutive_presses() {
-        let mut mode = Mode::default();
-        assert_eq!(press(&mut mode, "g"), Command::Consume);
-        assert_eq!(press(&mut mode, "escape"), Command::Consume);
-        assert_eq!(press(&mut mode, "g"), Command::Consume);
-        assert_eq!(press(&mut mode, "g"), Command::FirstLine);
-        assert_eq!(press(&mut mode, "shift-g"), Command::LastLine);
-        assert_eq!(mode, Mode::Normal);
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut vim, "g"), Command::Consume);
+        assert_eq!(press(&mut vim, "escape"), Command::Consume);
+        assert_eq!(press(&mut vim, "g"), Command::Consume);
+        assert_eq!(press(&mut vim, "g"), Command::FirstLine);
+        assert_eq!(press(&mut vim, "shift-g"), Command::LastLine);
+        assert_eq!(vim.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn visual_keeps_its_anchor_until_yank_or_escape() {
+        let mut vim = Vim::default();
+        press(&mut vim, "v");
+        assert_eq!(press(&mut vim, "l"), Command::Right);
+        assert_eq!(press(&mut vim, "g"), Command::Consume);
+        assert_eq!(press(&mut vim, "g"), Command::FirstLine);
+        assert_eq!(vim.mode, Mode::Visual { anchor: 7 });
+
+        let yank = vim.handle(&Keystroke::parse("y").unwrap(), 1);
+        assert_eq!(yank, Command::Yank { anchor: 7 });
+        assert_eq!(vim.mode, Mode::Normal);
+
+        press(&mut vim, "м");
+        assert_eq!(press(&mut vim, "escape"), Command::Consume);
+        assert_eq!(vim.mode, Mode::Normal);
     }
 }

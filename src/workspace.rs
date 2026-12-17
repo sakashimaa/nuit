@@ -1,21 +1,29 @@
 use gpui_kit::{
-    AppContext, Context, Entity, Focusable, FontWeight, IntoElement, Keystroke, ParentElement,
-    Render, Styled, Subscription, Window,
+    AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight, IntoElement, Keystroke,
+    ParentElement, Render, Styled, Subscription, Window,
     component::{
         ActiveTheme,
         input::{
             Editor, EditorState, GutterStyle, MoveDown, MoveEnd, MoveLeft, MoveRight, MoveUp,
-            Position, Redo, RopeExt, Undo,
+            Position, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo,
+            RopeExt, Undo,
         },
     },
-    div, px, relative, rgb,
+    div, px, relative, rgb, rgba,
 };
 
-use crate::vim::{Command, Mode};
+use crate::{
+    cursor,
+    vim::{Command, Mode, Vim},
+};
+
+const NORMAL: u32 = 0x94baff; /* thin (only INSERT mode) */
+const VISUAL: u32 = 0xcea5ff; /* fat */
 
 pub struct Workspace {
     editor: Entity<EditorState>,
-    mode: Mode,
+    vim: Vim,
+    selection: RangeDecorationCollection,
     position: Position,
     _keyboard: Subscription,
     _cursor: Subscription,
@@ -31,7 +39,11 @@ impl Workspace {
                 .soft_wrap(false)
                 .default_value(include_str!("scratch.ts").trim_end())
         });
-        editor.update(cx, |state, cx| state.focus(window, cx));
+
+        let selection = editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.create_range_decorations_collection(Vec::new(), cx)
+        });
 
         /* Intercept before GPUI resolves bindings such as Backspace and Paste. */
         let workspace = cx.weak_entity();
@@ -51,6 +63,10 @@ impl Workspace {
             if this.position != position {
                 this.position = position;
 
+                if this.vim.mode.visual_anchor().is_some() {
+                    this.update_selection(cx);
+                }
+
                 cx.notify();
             }
         });
@@ -58,17 +74,38 @@ impl Workspace {
         Self {
             position: editor.read(cx).cursor_position(),
             editor,
-            mode: Mode::default(),
+            vim: Vim::default(),
+            selection,
             _keyboard: keyboard,
             _cursor: cursor,
         }
     }
 
-    fn on_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = self.mode;
-        let command = self.mode.handle(key);
+    fn update_selection(&self, cx: &mut Context<Self>) {
+        let Some(anchor) = self.vim.mode.visual_anchor() else {
+            self.selection.clear(cx);
+            return;
+        };
 
-        if self.mode != previous {
+        let state = self.editor.read(cx);
+
+        let range = cursor::visual_range(state.text(), anchor, state.cursor());
+        let highlight = RangeDecoration::new(range)
+            .with_style(RangeDecorationStyle::Fill)
+            .with_color(rgba(0xb588ff55).into());
+
+        self.selection.set(vec![highlight], cx);
+    }
+
+    fn on_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.vim;
+        let command = self.vim.handle(key, self.editor.read(cx).cursor());
+
+        if self.vim.mode.visual_anchor() != previous.mode.visual_anchor() {
+            self.update_selection(cx);
+        }
+
+        if self.vim != previous {
             cx.notify();
         }
 
@@ -113,15 +150,28 @@ impl Workspace {
             }
             Command::Undo => window.dispatch_action(Box::new(Undo), cx),
             Command::Redo => window.dispatch_action(Box::new(Redo), cx),
+            Command::Yank { anchor } => {
+                let range = cursor::visual_range(text, anchor, offset);
+
+                if !range.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.slice(range).to_string()));
+                }
+            }
             Command::Pass | Command::Consume | Command::Left | Command::Right => {}
         }
     }
 
     fn status_bar(&self) -> impl IntoElement {
-        let (label, accent, hint) = match self.mode {
-            Mode::Normal => ("NORMAL", 0x94baff, "hjkl  Move     i  Insert"),
-            Mode::PendingG => ("NORMAL", 0x94baff, "g  First line     Esc  Cancel"),
+        let (label, accent, hint) = match self.vim.mode {
+            Mode::Normal => ("NORMAL", NORMAL, "hjkl  Move     i  Insert     v  Visual"),
+            Mode::Visual { .. } => ("VISUAL", VISUAL, "y  Copy     Esc  Normal"),
             Mode::Insert => ("INSERT", 0x87dcc2, "Esc  Normal"),
+        };
+
+        let hint = if self.vim.pending_g {
+            "g  First line     Esc  Cancel"
+        } else {
+            hint
         };
 
         div()
@@ -166,6 +216,13 @@ impl Render for Workspace {
             .style
             .editor_background
             .unwrap_or(theme.background);
+
+        let block = match self.vim.mode {
+            Mode::Normal => Some(cursor::block(self.editor.clone(), NORMAL)),
+            Mode::Visual { .. } => Some(cursor::block(self.editor.clone(), VISUAL)),
+            Mode::Insert => None,
+        };
+
         let tab = div()
             .flex()
             .items_center()
@@ -202,14 +259,20 @@ impl Render for Workspace {
                     .child(div().text_color(rgb(0x9ca7ba)).child("In memory")),
             )
             .child(
-                div().flex_1().min_h_0().pt(px(12.)).child(
-                    Editor::new(&self.editor)
-                        .aria_label("scratch.ts")
-                        .appearance(false)
-                        .h(relative(1.))
-                        .text_size(px(15.))
-                        .gutter_style(GutterStyle::default().with_gap(px(20.))),
-                ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(px(12.))
+                    .child(
+                        Editor::new(&self.editor)
+                            .aria_label("scratch.ts")
+                            .appearance(false)
+                            .h(relative(1.))
+                            .text_size(cursor::FONT_SIZE)
+                            .gutter_style(GutterStyle::default().with_gap(px(20.))),
+                    )
+                    .children(block),
             )
             .child(self.status_bar())
     }
