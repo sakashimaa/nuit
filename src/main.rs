@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cursor;
+mod document;
 mod gutter;
+mod sidebar;
 mod vim;
 mod workspace;
 

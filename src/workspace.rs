@@ -1,18 +1,24 @@
+use std::collections::HashMap;
+
 use gpui_kit::{
     AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight, IntoElement, Keystroke,
-    ParentElement, Render, Styled, Subscription, Window,
+    Modifiers, ParentElement, Render, SharedString, Styled, Subscription, Task, Window,
     component::{
         ActiveTheme,
         input::{
-            Editor, EditorState, MoveDown, MoveEnd, MoveLeft, MoveRight, MoveUp, Position,
-            RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo, RopeExt, Undo,
+            Editor, EditorState, InputEvent, MoveDown, MoveEnd, MoveLeft, MoveRight, MoveUp,
+            Position, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo,
+            RopeExt, Undo,
         },
     },
     div, px, relative, rgb, rgba,
 };
 
 use crate::{
-    cursor, gutter,
+    cursor,
+    document::{Document, SCRATCH_TEXT},
+    gutter,
+    sidebar::{Command as SidebarCommand, Sidebar},
     vim::{Command, Mode, Pending, Vim},
 };
 
@@ -21,11 +27,17 @@ const VISUAL: u32 = 0xcea5ff; /* fat */
 
 pub struct Workspace {
     editor: Entity<EditorState>,
+    document: Document,
+    drafts: HashMap<Document, SharedString>,
+    modified: bool,
+    sidebar: Option<Entity<Sidebar>>,
+    opening: Option<Task<()>>,
     vim: Vim,
     selection: RangeDecorationCollection,
     position: Position,
     _keyboard: Subscription,
     _cursor: Subscription,
+    _changes: Subscription,
 }
 
 impl Workspace {
@@ -37,7 +49,7 @@ impl Workspace {
                 .active_line_only_when_focused(false)
                 .indent_guides(true)
                 .soft_wrap(false)
-                .default_value(include_str!("scratch.ts").trim_end())
+                .default_value(SCRATCH_TEXT.trim_end())
         });
 
         let selection = editor.update(cx, |state, cx| {
@@ -47,13 +59,20 @@ impl Workspace {
 
         /* Intercept before GPUI resolves bindings such as Backspace and Paste. */
         let workspace = cx.weak_entity();
-        let focus = editor.read(cx).focus_handle(cx);
+        let window_id = window.window_handle().window_id();
 
         let keyboard = cx.intercept_keystrokes(move |event, window, cx| {
-            if focus.is_focused(window) {
+            if window.window_handle().window_id() == window_id {
                 let _ = workspace.update(cx, |this, cx| {
                     this.on_key(&event.keystroke, window, cx);
                 });
+            }
+        });
+
+        let changes = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && !this.modified {
+                this.modified = true;
+                cx.notify();
             }
         });
 
@@ -74,11 +93,101 @@ impl Workspace {
         Self {
             position: editor.read(cx).cursor_position(),
             editor,
+            document: Document::Scratch,
+            drafts: HashMap::new(),
+            modified: false,
+            sidebar: None,
+            opening: None,
             vim: Vim::default(),
             selection,
             _keyboard: keyboard,
             _cursor: cursor,
+            _changes: changes,
         }
+    }
+
+    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = None;
+        if let Some(sidebar) = &self.sidebar {
+            sidebar.update(cx, |sidebar, cx| sidebar.set_message(None, cx));
+        }
+
+        cx.focus_view(&self.editor, window);
+        cx.notify();
+    }
+
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sidebar) = &self.sidebar else {
+            return;
+        };
+        let Some(document) = sidebar.read(cx).selected() else {
+            return;
+        };
+
+        if document == self.document {
+            self.vim = Vim::default();
+            self.selection.clear(cx);
+            self.focus_editor(window, cx);
+            return;
+        }
+
+        if let Some(text) = self.drafts.remove(&document) {
+            self.show_document(document, text, true, window, cx);
+            return;
+        }
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_message(Some("Opening…".into()), cx)
+        });
+        let read = cx.background_spawn(async move {
+            let result = document.read();
+            (document, result)
+        });
+
+        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+            let (document, result) = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(sidebar) = &this.sidebar else {
+                    return;
+                };
+                if !sidebar.focus_handle(cx).is_focused(window) {
+                    sidebar.update(cx, |sidebar, cx| sidebar.set_message(None, cx));
+                    return;
+                }
+
+                match result {
+                    Ok(text) => this.show_document(document, text, false, window, cx),
+                    Err(error) => sidebar.update(cx, |sidebar, cx| {
+                        sidebar.set_message(Some(format!("Cannot open file. {error}").into()), cx);
+                    }),
+                }
+            });
+        }));
+    }
+
+    fn show_document(
+        &mut self,
+        document: Document,
+        text: SharedString,
+        modified: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modified {
+            self.drafts
+                .insert(self.document.clone(), self.editor.read(cx).value());
+        }
+
+        self.vim = Vim::default();
+        self.selection.clear(cx);
+        self.document = document;
+        self.modified = modified;
+
+        self.editor.update(cx, |state, cx| {
+            state.set_highlighter(self.document.language(), cx);
+            state.set_value(text, window, cx);
+        });
+        self.focus_editor(window, cx);
     }
 
     fn update_selection(&self, cx: &mut Context<Self>) {
@@ -98,6 +207,75 @@ impl Workspace {
     }
 
     fn on_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if Sidebar::is_toggle(key) {
+            cx.stop_propagation();
+            window.prevent_default();
+
+            self.vim.pending = Pending::None;
+            if self.sidebar.take().is_some() {
+                self.focus_editor(window, cx);
+            } else {
+                let scratch = self.drafts.contains_key(&Document::Scratch)
+                    || (self.document == Document::Scratch && self.modified);
+                let sidebar = cx.new(|cx| Sidebar::new(self.document.clone(), scratch, cx));
+                cx.focus_view(&sidebar, window);
+                self.sidebar = Some(sidebar);
+                cx.notify();
+            }
+
+            return;
+        }
+
+        if let Some(sidebar) = &self.sidebar
+            && key.modifiers == Modifiers::control()
+            && key.key == "0"
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+
+            self.vim.pending = Pending::None;
+            cx.focus_view(sidebar, window);
+            cx.notify();
+            return;
+        }
+
+        if let Some(sidebar) = &self.sidebar
+            && key.modifiers == Modifiers::alt()
+            && matches!(key.key.as_str(), "up" | "down")
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            sidebar.update(cx, |sidebar, cx| sidebar.scroll(key.key == "down", cx));
+            return;
+        }
+
+        if let Some(sidebar) = &self.sidebar
+            && sidebar.focus_handle(cx).is_focused(window)
+        {
+            let Some(command) = SidebarCommand::from_key(key) else {
+                return;
+            };
+
+            cx.stop_propagation();
+            window.prevent_default();
+            self.opening = None;
+
+            match command {
+                SidebarCommand::Next | SidebarCommand::Previous => {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.move_selection(command == SidebarCommand::Next, cx);
+                    });
+                }
+                SidebarCommand::Open => self.open_selected(window, cx),
+                SidebarCommand::Return => self.focus_editor(window, cx),
+            }
+            return;
+        }
+
+        if !self.editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+
         let previous = self.vim;
         let command = self.vim.handle(key, self.editor.read(cx).cursor());
 
@@ -185,14 +363,15 @@ impl Workspace {
         }
     }
 
-    fn status_bar(&self) -> impl IntoElement {
+    fn status_bar(&self, browsing: bool, typescript: bool) -> impl IntoElement {
         let (label, accent, hint) = match self.vim.mode {
+            _ if browsing => ("FILES", NORMAL, "jk  Move     Enter  Open     Esc  Editor"),
             Mode::Normal => ("NORMAL", NORMAL, "hjkl  Move     i  Insert     v  Visual"),
             Mode::Visual { .. } => ("VISUAL", VISUAL, "y  Copy     Esc  Normal"),
             Mode::Insert => ("INSERT", 0x87dcc2, "Esc  Normal"),
         };
 
-        let hint: gpui_kit::SharedString = match self.vim.pending {
+        let hint: SharedString = match self.vim.pending {
             Pending::None => hint.into(),
             Pending::G => "g  First line     Esc  Cancel".into(),
             Pending::Delete { .. } => "dd  Line     dw  Word     d$  To end".into(),
@@ -230,12 +409,16 @@ impl Workspace {
                 self.position.line + 1,
                 self.position.character + 1
             ))
-            .child("TypeScript")
+            .child(if typescript {
+                "TypeScript"
+            } else {
+                "Plain Text"
+            })
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let background = theme
             .highlight_theme
@@ -249,8 +432,23 @@ impl Render for Workspace {
             Mode::Insert => None,
         };
 
+        let browsing = self
+            .sidebar
+            .as_ref()
+            .is_some_and(|sidebar| sidebar.focus_handle(cx).is_focused(window));
+        let name = self.document.name();
+        let typescript = self.document.language() == "typescript";
+        let note = if self.modified {
+            "Unsaved"
+        } else if self.document == Document::Scratch {
+            "In memory"
+        } else {
+            ""
+        };
+
         let tab = div()
             .flex()
+            .min_w_0()
             .items_center()
             .h_full()
             .px(px(18.))
@@ -262,9 +460,50 @@ impl Render for Workspace {
                 div()
                     .text_color(rgb(0x79baff))
                     .font_weight(FontWeight::BOLD)
-                    .child("TS"),
+                    .child(if typescript { "TS" } else { "TXT" }),
             )
-            .child("scratch.ts");
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_ellipsis_middle()
+                    .child(name.clone()),
+            );
+
+        let editor = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(38.))
+                    .gap(px(16.))
+                    .bg(rgb(0x15181f))
+                    .child(tab)
+                    .child(div().flex_shrink_0().text_color(rgb(0x9ca7ba)).child(note)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(px(12.))
+                    .child(
+                        Editor::new(&self.editor)
+                            .aria_label(name)
+                            .appearance(false)
+                            .h(relative(1.))
+                            .text_size(cursor::FONT_SIZE)
+                            .gutter_style(gutter::style()),
+                    )
+                    .child(gutter::relative_numbers(self.editor.clone()))
+                    .children(block),
+            );
 
         div()
             .size_full()
@@ -276,31 +515,11 @@ impl Render for Workspace {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .h(px(38.))
-                    .gap(px(16.))
-                    .bg(rgb(0x15181f))
-                    .child(tab)
-                    .child(div().text_color(rgb(0x9ca7ba)).child("In memory")),
-            )
-            .child(
-                div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .pt(px(12.))
-                    .child(
-                        Editor::new(&self.editor)
-                            .aria_label("scratch.ts")
-                            .appearance(false)
-                            .h(relative(1.))
-                            .text_size(cursor::FONT_SIZE)
-                            .gutter_style(gutter::style()),
-                    )
-                    .child(gutter::relative_numbers(self.editor.clone()))
-                    .children(block),
+                    .child(editor)
+                    .children(self.sidebar.clone()),
             )
-            .child(self.status_bar())
+            .child(self.status_bar(browsing, typescript))
     }
 }
