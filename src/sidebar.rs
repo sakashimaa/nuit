@@ -1,4 +1,4 @@
-use std::{env, fs, io, path::Path, sync::Arc};
+use std::{collections::HashSet, env, fs, io, path::Path, sync::Arc};
 
 use gpui_kit::{
     App, AppContext, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
@@ -30,7 +30,7 @@ impl Command {
             "j" | "о" | "О" | "down" => Some(Self::Next),
             "k" | "л" | "Л" | "up" => Some(Self::Previous),
             "enter" => Some(Self::Open),
-            "escape" => Some(Self::Return),
+            "escape" | "left" | "h" | "р" | "Р" => Some(Self::Return),
             _ => None,
         }
     }
@@ -38,11 +38,11 @@ impl Command {
 
 struct Listing {
     folder: SharedString,
-    files: Arc<[(Document, SharedString)]>,
+    files: Arc<Vec<(Document, SharedString)>>,
 }
 
 impl Listing {
-    fn read(path: &Path, scratch: bool) -> io::Result<Self> {
+    fn read(path: &Path) -> io::Result<Self> {
         let mut files = Vec::new();
 
         for entry in fs::read_dir(path)? {
@@ -55,10 +55,6 @@ impl Listing {
         }
 
         files.sort_by_cached_key(|(_, name)| name.to_lowercase());
-        if scratch {
-            files.push((Document::Scratch, "scratch.ts  ·  In memory".into()));
-        }
-
         let folder = path.file_name().unwrap_or(path.as_os_str());
 
         Ok(Self {
@@ -66,11 +62,38 @@ impl Listing {
             files: files.into(),
         })
     }
+
+    fn include_drafts(&mut self, dirty: &HashSet<Document>) {
+        for file in dirty {
+            if let Document::File(path) = file
+                && !self.files.iter().any(|(listed, _)| listed == file)
+            {
+                Arc::make_mut(&mut self.files)
+                    .push((file.clone(), path.to_string_lossy().into_owned().into()));
+            }
+        }
+
+        let scratch = self
+            .files
+            .iter()
+            .position(|(file, _)| *file == Document::Scratch);
+        match (scratch, dirty.contains(&Document::Scratch)) {
+            (Some(index), false) => {
+                Arc::make_mut(&mut self.files).remove(index);
+            }
+            (None, true) => {
+                Arc::make_mut(&mut self.files)
+                    .push((Document::Scratch, "scratch.ts  ·  In memory".into()));
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct Sidebar {
     focus: FocusHandle,
     listing: Option<io::Result<Listing>>,
+    dirty: Arc<HashSet<Document>>,
     selected: usize,
     message: Option<SharedString>,
     scroll: UniformListScrollHandle,
@@ -84,20 +107,22 @@ impl Focusable for Sidebar {
 }
 
 impl Sidebar {
-    pub fn new(active: Document, scratch: bool, cx: &mut Context<Self>) -> Self {
-        let read = cx.background_spawn(async move {
-            env::current_dir().and_then(|path| Listing::read(&path, scratch))
-        });
+    pub fn new(active: Document, dirty: HashSet<Document>, cx: &mut Context<Self>) -> Self {
+        let read =
+            cx.background_spawn(
+                async move { env::current_dir().and_then(|path| Listing::read(&path)) },
+            );
 
         let load = cx.spawn(async move |this, cx| {
-            let listing = read.await;
+            let mut listing = read.await;
             let _ = this.update(cx, |sidebar, cx| {
-                if active != Document::Scratch
-                    && let Ok(listing) = &listing
-                    && let Some(index) = listing.files.iter().position(|(file, _)| *file == active)
-                {
-                    sidebar.selected = index;
-                    sidebar.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                if let Ok(listing) = &mut listing {
+                    listing.include_drafts(&sidebar.dirty);
+                    if let Some(index) = listing.files.iter().position(|(file, _)| *file == active)
+                    {
+                        sidebar.selected = index;
+                        sidebar.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                    }
                 }
 
                 sidebar.listing = Some(listing);
@@ -108,11 +133,22 @@ impl Sidebar {
         Self {
             focus: cx.focus_handle(),
             listing: None,
+            dirty: Arc::new(dirty),
             selected: 0,
             message: None,
             scroll: UniformListScrollHandle::new(),
             _load: load,
         }
+    }
+
+    pub fn set_dirty(&mut self, dirty: HashSet<Document>, cx: &mut Context<Self>) {
+        self.dirty = Arc::new(dirty);
+        if let Some(Ok(listing)) = &mut self.listing {
+            listing.include_drafts(&self.dirty);
+            self.selected = self.selected.min(listing.files.len().saturating_sub(1));
+        }
+
+        cx.notify();
     }
 
     pub fn is_toggle(key: &Keystroke) -> bool {
@@ -194,7 +230,7 @@ impl Render for Sidebar {
                     .text_size(px(11.))
                     .text_color(rgb(if focused { 0x94baff } else { 0x9ca7ba }))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("FILES"))
-                    .child(if focused { "Ctrl+B" } else { "Ctrl+0" }),
+                    .child(if focused { "Ctrl+1  Editor" } else { "Ctrl+0" }),
             );
 
         let listing = match &self.listing {
@@ -206,6 +242,7 @@ impl Render for Sidebar {
         };
 
         let files = listing.files.clone();
+        let dirty = self.dirty.clone();
         let panel = panel.child(
             div()
                 .flex()
@@ -250,25 +287,29 @@ impl Render for Sidebar {
                 uniform_list("files", files.len(), move |range, _, _| {
                     range
                         .map(|index| {
-                            let (_, name) = &files[index];
-                            let background = match (index == selected, focused) {
-                                (true, true) => 0x30476b,
-                                (true, false) => 0x252b38,
-                                _ => 0x191c24,
+                            let (file, name) = &files[index];
+                            let (background, border, icon) = match (index == selected, focused) {
+                                (true, true) => (0x253349, 0x496185, 0xa2c4fa),
+                                (true, false) => (0x222834, 0x343e50, 0xabbad0),
+                                _ => (0x191c24, 0x191c24, 0x8996ab),
                             };
 
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .bg(rgb(background))
+                                .border_1()
+                                .border_color(rgb(border))
+                                .rounded(px(4.))
                                 .h(px(ROW_HEIGHT))
-                                .pl(px(30.))
+                                .pl(px(29.))
                                 .pr(px(12.))
                                 .gap(px(8.))
                                 .child(
                                     Icon::new(IconName::FileText)
                                         .size(px(14.))
-                                        .text_color(rgb(0x8996ab)),
+                                        .text_color(rgb(icon)),
                                 )
                                 .child(
                                     div()
@@ -278,6 +319,7 @@ impl Render for Sidebar {
                                         .text_ellipsis_middle()
                                         .child(name.clone()),
                                 )
+                                .children(dirty.contains(file).then(dirty_dot))
                         })
                         .collect()
                 })
@@ -294,6 +336,14 @@ impl Render for Sidebar {
                     .child(message)
             }))
     }
+}
+
+pub fn dirty_dot() -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .size(px(8.))
+        .rounded_full()
+        .bg(rgb(0xdce6f8))
 }
 
 #[cfg(test)]
@@ -314,7 +364,7 @@ mod tests {
     #[test]
     fn listing_contains_only_sorted_top_level_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let listing = Listing::read(root, false).unwrap();
+        let listing = Listing::read(root).unwrap();
 
         let files = &listing.files;
         assert!(files.iter().any(|(_, name)| name.as_str() == "Cargo.toml"));
@@ -324,6 +374,32 @@ mod tests {
                 .all(|(_, name)| root.join(name.as_str()).is_file())
         );
         assert!(files.is_sorted_by_key(|(_, name)| name.to_lowercase()));
+    }
+
+    #[test]
+    fn drafts_stay_accessible_without_duplicating_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.ts");
+        fs::write(&path, "text").unwrap();
+
+        let mut listing = Listing::read(dir.path()).unwrap();
+        let dirty = HashSet::from([
+            Document::File(path),
+            Document::File(dir.path().join("other/file.ts")),
+            Document::Scratch,
+        ]);
+        listing.include_drafts(&dirty);
+        listing.include_drafts(&dirty);
+        assert_eq!(listing.files.len(), 3);
+        assert_eq!(listing.files[2].0, Document::Scratch);
+
+        listing.include_drafts(&HashSet::new());
+        assert!(
+            listing
+                .files
+                .iter()
+                .all(|(file, _)| *file != Document::Scratch)
+        );
     }
 
     #[test]
@@ -337,7 +413,9 @@ mod tests {
             assert_eq!(command(key), Some(Command::Previous));
         }
 
-        assert_eq!(command("escape"), Some(Command::Return));
+        for key in ["escape", "left", "h", "р"] {
+            assert_eq!(command(key), Some(Command::Return));
+        }
         assert_eq!(command("enter"), Some(Command::Open));
         assert_eq!(command("ctrl-j"), None);
     }

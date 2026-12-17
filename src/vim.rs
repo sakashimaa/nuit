@@ -1,4 +1,4 @@
-use gpui_kit::Keystroke;
+use gpui_kit::{Keystroke, Modifiers};
 
 mod edit;
 pub use edit::Edit;
@@ -39,6 +39,8 @@ pub enum Pending {
     Change,
     ChangeInner,
     Count(usize),
+    Colon,
+    Write,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,11 +57,16 @@ pub enum Command {
     LastLine,
     Undo,
     Redo,
+    Save,
     Edit(Edit),
     Yank { anchor: usize },
 }
 
 impl Vim {
+    pub fn is_save(stroke: &Keystroke) -> bool {
+        stroke.modifiers == Modifiers::control() && matches!(stroke.key.as_str(), "s" | "ы" | "Ы")
+    }
+
     pub fn handle(&mut self, stroke: &Keystroke, cursor: usize) -> Command {
         let key = stroke.key.as_str();
 
@@ -157,6 +164,10 @@ impl Vim {
             }
             ("g", true) => Command::LastLine,
             _ if self.mode != Mode::Normal => Command::Consume,
+            (":" | "Ж", _) | (";" | "ж", true) => {
+                self.pending = Pending::Colon;
+                Command::Consume
+            }
             ("d", false) => {
                 self.pending = Pending::Delete {
                     cyrillic: matches!(stroke.key.as_str(), "в" | "В"),
@@ -190,6 +201,15 @@ impl Vim {
 
     fn complete(&mut self, pending: Pending, key: &str, shift: bool) -> Command {
         match (pending, key, shift) {
+            (Pending::Colon, "w", false) => {
+                self.pending = Pending::Write;
+                Command::Consume
+            }
+            (Pending::Write, "backspace", false) => {
+                self.pending = Pending::Colon;
+                Command::Consume
+            }
+            (Pending::Write, "enter", false) => Command::Save,
             (Pending::G, "g", false) => Command::FirstLine,
             (Pending::Delete { .. }, "d", false) => Command::Edit(Edit::DeleteLine),
             (Pending::Delete { .. }, "w", false) => Command::Edit(Edit::DeleteWord),
@@ -229,6 +249,49 @@ mod tests {
         assert_eq!(press(&mut vim, "escape"), Command::Left);
         assert_eq!(press(&mut vim, "h"), Command::Left);
         assert_eq!(vim.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn save_shortcut_requires_control_in_either_layout() {
+        for key in ["ctrl-s", "ctrl-ы", "ctrl-Ы"] {
+            assert!(Vim::is_save(&Keystroke::parse(key).unwrap()));
+        }
+
+        for key in ["s", "ы", "ctrl-shift-s", "alt-s"] {
+            assert!(!Vim::is_save(&Keystroke::parse(key).unwrap()));
+        }
+    }
+
+    #[test]
+    fn write_requires_enter_and_never_intercepts_insert_text() {
+        let mut vim = Vim::default();
+        for (colon, w) in [(":", "w"), ("shift-;", "w"), ("Ж", "ц"), (":", "Ц")] {
+            assert_eq!(press(&mut vim, colon), Command::Consume);
+            assert_eq!(press(&mut vim, w), Command::Consume);
+            assert_eq!(vim.pending, Pending::Write);
+            assert_eq!(press(&mut vim, "enter"), Command::Save);
+            assert_eq!(vim, Vim::default());
+        }
+
+        for key in [
+            ":",
+            "w",
+            "backspace",
+            "w",
+            "escape",
+            "enter",
+            ":",
+            "q",
+            "enter",
+        ] {
+            assert_eq!(press(&mut vim, key), Command::Consume);
+        }
+        assert_eq!(vim, Vim::default());
+
+        press(&mut vim, "i");
+        for key in [":", "w", "enter"] {
+            assert_eq!(press(&mut vim, key), Command::Pass);
+        }
     }
 
     #[test]

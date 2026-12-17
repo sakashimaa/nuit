@@ -1,8 +1,13 @@
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::{Path, PathBuf},
+};
 
 use gpui_kit::{
     AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight, IntoElement, Keystroke,
-    Modifiers, ParentElement, Render, SharedString, Styled, Subscription, Task, Window,
+    Modifiers, ParentElement, PromptLevel, Render, SharedString, Styled, Subscription, Task,
+    Window,
     component::{
         ActiveTheme,
         input::{
@@ -16,20 +21,29 @@ use gpui_kit::{
 
 use crate::{
     cursor,
-    document::{Document, SCRATCH_TEXT},
+    document::{Document, FileContent},
     gutter,
-    sidebar::{Command as SidebarCommand, Sidebar},
+    sidebar::{Command as SidebarCommand, Sidebar, dirty_dot},
     vim::{Command, Mode, Pending, Vim},
 };
 
 const NORMAL: u32 = 0x94baff; /* thin (only INSERT mode) */
 const VISUAL: u32 = 0xcea5ff; /* fat */
 
+struct Draft {
+    text: SharedString,
+    saved: FileContent,
+}
+
 pub struct Workspace {
     editor: Entity<EditorState>,
     document: Document,
-    drafts: HashMap<Document, SharedString>,
+    drafts: HashMap<Document, Draft>,
+    saved: FileContent,
     modified: bool,
+    saving: bool,
+    save_again: bool,
+    save_error: Option<SharedString>,
     sidebar: Option<Entity<Sidebar>>,
     opening: Option<Task<()>>,
     vim: Vim,
@@ -42,6 +56,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let saved = FileContent::scratch();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("typescript")
@@ -49,7 +64,7 @@ impl Workspace {
                 .active_line_only_when_focused(false)
                 .indent_guides(true)
                 .soft_wrap(false)
-                .default_value(SCRATCH_TEXT.trim_end())
+                .default_value(saved.text.clone())
         });
 
         let selection = editor.update(cx, |state, cx| {
@@ -70,10 +85,39 @@ impl Workspace {
         });
 
         let changes = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) && !this.modified {
-                this.modified = true;
-                cx.notify();
+            if matches!(event, InputEvent::Change) {
+                this.update_modified(cx);
             }
+        });
+
+        let workspace = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return true;
+            };
+            let state = workspace.read(cx);
+            if state.saving {
+                return false;
+            }
+            if !state.modified && state.drafts.is_empty() {
+                return true;
+            }
+
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Discard unsaved changes?",
+                Some("Closing Nuit will discard edits in all unsaved files."),
+                &["Cancel", "Discard"],
+                cx,
+            );
+            window
+                .spawn(cx, async move |cx| {
+                    if matches!(answer.await, Ok(1)) {
+                        let _ = cx.update(|window, _| window.remove_window());
+                    }
+                })
+                .detach();
+            false
         });
 
         let cursor = cx.observe(&editor, |this, editor, cx| {
@@ -95,7 +139,11 @@ impl Workspace {
             editor,
             document: Document::Scratch,
             drafts: HashMap::new(),
+            saved,
             modified: false,
+            saving: false,
+            save_again: false,
+            save_error: None,
             sidebar: None,
             opening: None,
             vim: Vim::default(),
@@ -104,6 +152,142 @@ impl Workspace {
             _cursor: cursor,
             _changes: changes,
         }
+    }
+
+    fn dirty_documents(&self) -> HashSet<Document> {
+        let mut dirty: HashSet<_> = self.drafts.keys().cloned().collect();
+        if self.modified {
+            dirty.insert(self.document.clone());
+        }
+
+        dirty
+    }
+
+    fn update_modified(&mut self, cx: &mut Context<Self>) {
+        let modified = self.editor.read(cx).text() != self.saved.text.as_str();
+        if self.modified == modified {
+            return;
+        }
+
+        self.modified = modified;
+        if !modified {
+            self.save_error = None;
+        }
+
+        if let Some(sidebar) = &self.sidebar {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_dirty(self.dirty_documents(), cx)
+            });
+        }
+        cx.notify();
+    }
+
+    fn show_sidebar(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sidebar = cx.new(|cx| Sidebar::new(self.document.clone(), self.dirty_documents(), cx));
+        if focus {
+            cx.focus_view(&sidebar, window);
+        }
+
+        self.sidebar = Some(sidebar);
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            self.save_again = true;
+            return;
+        }
+
+        if self.document != Document::Scratch && !self.modified {
+            return;
+        }
+
+        if self.opening.take().is_some()
+            && let Some(sidebar) = &self.sidebar
+        {
+            sidebar.update(cx, |sidebar, cx| sidebar.set_message(None, cx));
+        }
+
+        self.saving = true;
+        self.save_error = None;
+        cx.notify();
+
+        if let Document::File(path) = &self.document {
+            self.write_to(path.clone(), window, cx);
+            return;
+        }
+
+        let prompt = cx.prompt_for_new_path(Path::new("."), Some("scratch.ts"));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = prompt
+                .await
+                .map_err(io::Error::other)
+                .and_then(|path| path.map_err(io::Error::other));
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Some(path)) if this.drafts.contains_key(&Document::File(path.clone())) => {
+                        this.save_error = Some("This file has unsaved edits.".into());
+                    }
+                    Ok(Some(path)) => return this.write_to(path, window, cx),
+                    Ok(None) => {}
+                    Err(error) => this.save_error = Some(format!("Cannot save. {error}").into()),
+                }
+
+                this.saving = false;
+                this.save_again = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn write_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let save_as = self.document == Document::Scratch;
+        let saved = self.saved.clone();
+        let text = self.editor.read(cx).text().clone();
+        let write = cx.background_spawn(async move {
+            saved
+                .save(&path, text.to_string(), save_as)
+                .map(|content| (Document::File(path), content))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = write.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                let again = std::mem::take(&mut this.save_again);
+                cx.notify();
+
+                let (document, saved) = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        this.save_error = Some(format!("Cannot save. {error}").into());
+                        return;
+                    }
+                };
+
+                /* Typing may have continued after the snapshot was taken. */
+                this.saved = saved;
+                this.document = document;
+                this.update_modified(cx);
+                if save_as {
+                    this.editor.update(cx, |state, cx| {
+                        state.set_highlighter(this.document.language(), cx);
+                    });
+
+                    if let Some(sidebar) = &this.sidebar {
+                        let focused = sidebar.focus_handle(cx).is_focused(window);
+                        this.show_sidebar(focused, window, cx);
+                    }
+                }
+
+                if again {
+                    this.save(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -117,6 +301,10 @@ impl Workspace {
     }
 
     fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+
         let Some(sidebar) = &self.sidebar else {
             return;
         };
@@ -131,8 +319,8 @@ impl Workspace {
             return;
         }
 
-        if let Some(text) = self.drafts.remove(&document) {
-            self.show_document(document, text, true, window, cx);
+        if let Some(draft) = self.drafts.remove(&document) {
+            self.show_document(document, draft, window, cx);
             return;
         }
 
@@ -156,7 +344,13 @@ impl Workspace {
                 }
 
                 match result {
-                    Ok(text) => this.show_document(document, text, false, window, cx),
+                    Ok(saved) => {
+                        let draft = Draft {
+                            text: saved.text.clone(),
+                            saved,
+                        };
+                        this.show_document(document, draft, window, cx);
+                    }
                     Err(error) => sidebar.update(cx, |sidebar, cx| {
                         sidebar.set_message(Some(format!("Cannot open file. {error}").into()), cx);
                     }),
@@ -168,24 +362,30 @@ impl Workspace {
     fn show_document(
         &mut self,
         document: Document,
-        text: SharedString,
-        modified: bool,
+        draft: Draft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.modified {
-            self.drafts
-                .insert(self.document.clone(), self.editor.read(cx).value());
+            self.drafts.insert(
+                self.document.clone(),
+                Draft {
+                    text: self.editor.read(cx).value(),
+                    saved: self.saved.clone(),
+                },
+            );
         }
 
         self.vim = Vim::default();
         self.selection.clear(cx);
         self.document = document;
-        self.modified = modified;
+        self.modified = draft.text != draft.saved.text;
+        self.saved = draft.saved;
+        self.save_error = None;
 
         self.editor.update(cx, |state, cx| {
             state.set_highlighter(self.document.language(), cx);
-            state.set_value(text, window, cx);
+            state.set_value(draft.text, window, cx);
         });
         self.focus_editor(window, cx);
     }
@@ -207,6 +407,16 @@ impl Workspace {
     }
 
     fn on_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if Vim::is_save(key) {
+            cx.stop_propagation();
+            window.prevent_default();
+
+            self.vim.pending = Pending::None;
+            self.save(window, cx);
+            cx.notify();
+            return;
+        }
+
         if Sidebar::is_toggle(key) {
             cx.stop_propagation();
             window.prevent_default();
@@ -215,12 +425,7 @@ impl Workspace {
             if self.sidebar.take().is_some() {
                 self.focus_editor(window, cx);
             } else {
-                let scratch = self.drafts.contains_key(&Document::Scratch)
-                    || (self.document == Document::Scratch && self.modified);
-                let sidebar = cx.new(|cx| Sidebar::new(self.document.clone(), scratch, cx));
-                cx.focus_view(&sidebar, window);
-                self.sidebar = Some(sidebar);
-                cx.notify();
+                self.show_sidebar(true, window, cx);
             }
 
             return;
@@ -228,14 +433,18 @@ impl Workspace {
 
         if let Some(sidebar) = &self.sidebar
             && key.modifiers == Modifiers::control()
-            && key.key == "0"
+            && matches!(key.key.as_str(), "0" | "1")
         {
             cx.stop_propagation();
             window.prevent_default();
 
             self.vim.pending = Pending::None;
-            cx.focus_view(sidebar, window);
-            cx.notify();
+            if key.key == "1" {
+                self.focus_editor(window, cx);
+            } else {
+                cx.focus_view(sidebar, window);
+                cx.notify();
+            }
             return;
         }
 
@@ -348,6 +557,7 @@ impl Workspace {
             }
             Command::Undo => window.dispatch_action(Box::new(Undo), cx),
             Command::Redo => window.dispatch_action(Box::new(Redo), cx),
+            Command::Save => self.save(window, cx),
             Command::Edit(edit) => {
                 self.editor
                     .update(cx, |state, cx| edit.apply(state, window, cx));
@@ -365,7 +575,11 @@ impl Workspace {
 
     fn status_bar(&self, browsing: bool, typescript: bool) -> impl IntoElement {
         let (label, accent, hint) = match self.vim.mode {
-            _ if browsing => ("FILES", NORMAL, "jk  Move     Enter  Open     Esc  Editor"),
+            _ if browsing => (
+                "FILES",
+                NORMAL,
+                "jk  Move     Enter  Open     Ctrl+1  Editor",
+            ),
             Mode::Normal => ("NORMAL", NORMAL, "hjkl  Move     i  Insert     v  Visual"),
             Mode::Visual { .. } => ("VISUAL", VISUAL, "y  Copy     Esc  Normal"),
             Mode::Insert => ("INSERT", 0x87dcc2, "Esc  Normal"),
@@ -377,6 +591,8 @@ impl Workspace {
             Pending::Delete { .. } => "dd  Line     dw  Word     d$  To end".into(),
             Pending::Change | Pending::ChangeInner => "ciw  Change word     Esc  Cancel".into(),
             Pending::Count(n) => format!("{n}j  Down     {n}k  Up").into(),
+            Pending::Colon => ":".into(),
+            Pending::Write => ":w".into(),
         };
 
         div()
@@ -403,7 +619,7 @@ impl Workspace {
                     .font_weight(FontWeight::BOLD)
                     .child(label),
             )
-            .child(div().flex_1().child(hint))
+            .child(div().min_w_0().flex_1().truncate().child(hint))
             .child(format!(
                 "Ln {}, Col {}",
                 self.position.line + 1,
@@ -438,12 +654,14 @@ impl Render for Workspace {
             .is_some_and(|sidebar| sidebar.focus_handle(cx).is_focused(window));
         let name = self.document.name();
         let typescript = self.document.language() == "typescript";
-        let note = if self.modified {
-            "Unsaved"
+        let note: SharedString = if let Some(error) = &self.save_error {
+            error.clone()
+        } else if self.saving {
+            "Saving…".into()
         } else if self.document == Document::Scratch {
-            "In memory"
+            "In memory".into()
         } else {
-            ""
+            "".into()
         };
 
         let tab = div()
@@ -468,7 +686,8 @@ impl Render for Workspace {
                     .truncate()
                     .text_ellipsis_middle()
                     .child(name.clone()),
-            );
+            )
+            .children(self.modified.then(dirty_dot));
 
         let editor = div()
             .flex_1()
@@ -485,7 +704,17 @@ impl Render for Workspace {
                     .gap(px(16.))
                     .bg(rgb(0x15181f))
                     .child(tab)
-                    .child(div().flex_shrink_0().text_color(rgb(0x9ca7ba)).child(note)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(if self.save_error.is_some() {
+                                0xffa6a6
+                            } else {
+                                0x9ca7ba
+                            }))
+                            .child(note),
+                    ),
             )
             .child(
                 div()
