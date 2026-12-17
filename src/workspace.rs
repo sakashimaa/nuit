@@ -4,16 +4,15 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         input::{
-            Editor, EditorState, GutterStyle, MoveDown, MoveEnd, MoveLeft, MoveRight, MoveUp,
-            Position, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo,
-            RopeExt, Undo,
+            Editor, EditorState, MoveDown, MoveEnd, MoveLeft, MoveRight, MoveUp, Position,
+            RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo, RopeExt, Undo,
         },
     },
     div, px, relative, rgb, rgba,
 };
 
 use crate::{
-    cursor,
+    cursor, gutter,
     vim::{Command, Mode, Vim},
 };
 
@@ -35,6 +34,7 @@ impl Workspace {
             EditorState::new(window, cx)
                 .language("typescript")
                 .line_number(true)
+                .active_line_only_when_focused(false)
                 .indent_guides(true)
                 .soft_wrap(false)
                 .default_value(include_str!("scratch.ts").trim_end())
@@ -270,8 +270,9 @@ impl Render for Workspace {
                             .appearance(false)
                             .h(relative(1.))
                             .text_size(cursor::FONT_SIZE)
-                            .gutter_style(GutterStyle::default().with_gap(px(20.))),
+                            .gutter_style(gutter::style()),
                     )
+                    .child(gutter::relative_numbers(self.editor.clone()))
                     .children(block),
             )
             .child(self.status_bar())
