@@ -5,7 +5,7 @@ use std::{
 
 use gpui_kit::{AppContext, Context, Focusable, PromptLevel, Window};
 
-use super::{Draft, Workspace};
+use super::Workspace;
 use crate::{document::Document, vim::Vim};
 
 impl Workspace {
@@ -15,11 +15,11 @@ impl Workspace {
             let Some(workspace) = workspace.upgrade() else {
                 return true;
             };
-            let state = workspace.read(cx);
-            if state.saving {
+            let buffers = &workspace.read(cx).buffers;
+            if buffers.saving {
                 return false;
             }
-            if !state.modified && state.drafts.is_empty() {
+            if !buffers.has_unsaved_changes() {
                 return true;
             }
 
@@ -42,26 +42,19 @@ impl Workspace {
     }
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
-            self.save_again = true;
+        if !self.buffers.begin_save() {
             return;
         }
 
-        if self.document != Document::Scratch && !self.modified {
-            return;
-        }
-
-        if self.opening.take().is_some()
+        if self.buffers.opening.take().is_some()
             && let Some(sidebar) = &self.sidebar
         {
             sidebar.update(cx, |sidebar, cx| sidebar.set_message(None, cx));
         }
 
-        self.saving = true;
-        self.save_error = None;
         cx.notify();
 
-        if let Document::File(path) = &self.document {
+        if let Document::File(path) = &self.buffers.document {
             self.write_to(path.clone(), window, cx);
             return;
         }
@@ -75,16 +68,17 @@ impl Workspace {
 
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(Some(path)) if this.drafts.contains_key(&Document::File(path.clone())) => {
-                        this.save_error = Some("This file has unsaved edits.".into());
+                    Ok(Some(path)) if this.buffers.has_draft(&Document::File(path.clone())) => {
+                        this.buffers.save_error = Some("This file has unsaved edits.".into());
                     }
                     Ok(Some(path)) => return this.write_to(path, window, cx),
                     Ok(None) => {}
-                    Err(error) => this.save_error = Some(format!("Cannot save. {error}").into()),
+                    Err(error) => {
+                        this.buffers.save_error = Some(format!("Cannot save. {error}").into());
+                    }
                 }
 
-                this.saving = false;
-                this.save_again = false;
+                this.buffers.finish_save();
                 cx.notify();
             });
         })
@@ -92,8 +86,8 @@ impl Workspace {
     }
 
     fn write_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let save_as = self.document == Document::Scratch;
-        let saved = self.saved.clone();
+        let save_as = self.buffers.document == Document::Scratch;
+        let saved = self.buffers.saved.clone();
         let text = self.editor.read(cx).text().clone();
         let write = cx.background_spawn(async move {
             saved
@@ -104,25 +98,24 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = write.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                let again = std::mem::take(&mut this.save_again);
+                let again = this.buffers.finish_save();
                 cx.notify();
 
                 let (document, saved) = match result {
                     Ok(result) => result,
                     Err(error) => {
-                        this.save_error = Some(format!("Cannot save. {error}").into());
+                        this.buffers.save_error = Some(format!("Cannot save. {error}").into());
                         return;
                     }
                 };
 
                 /* Typing may have continued after the snapshot was taken. */
-                this.saved = saved;
-                this.document = document;
+                this.buffers.saved = saved;
+                this.buffers.document = document;
                 this.update_modified(cx);
                 if save_as {
                     this.editor.update(cx, |state, cx| {
-                        state.set_highlighter(this.document.language(), cx);
+                        state.set_highlighter(this.buffers.document.language(), cx);
                     });
 
                     if let Some(sidebar) = &this.sidebar {
@@ -140,7 +133,7 @@ impl Workspace {
     }
 
     pub(super) fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.buffers.saving {
             return;
         }
 
@@ -151,14 +144,14 @@ impl Workspace {
             return;
         };
 
-        if document == self.document {
+        if document == self.buffers.document {
             self.vim = Vim::default();
             self.selection.clear(cx);
             self.focus_editor(window, cx);
             return;
         }
 
-        if let Some(draft) = self.drafts.remove(&document) {
+        if let Some(draft) = self.buffers.take_draft(&document) {
             self.show_document(document, draft, window, cx);
             return;
         }
@@ -171,7 +164,7 @@ impl Workspace {
             (document, result)
         });
 
-        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+        self.buffers.opening = Some(cx.spawn_in(window, async move |this, cx| {
             let (document, result) = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(sidebar) = &this.sidebar else {
@@ -183,13 +176,7 @@ impl Workspace {
                 }
 
                 match result {
-                    Ok(saved) => {
-                        let draft = Draft {
-                            text: saved.text.clone(),
-                            saved,
-                        };
-                        this.show_document(document, draft, window, cx);
-                    }
+                    Ok(saved) => this.show_document(document, saved.into(), window, cx),
                     Err(error) => sidebar.update(cx, |sidebar, cx| {
                         sidebar.set_message(Some(format!("Cannot open file. {error}").into()), cx);
                     }),

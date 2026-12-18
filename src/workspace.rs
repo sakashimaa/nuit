@@ -4,35 +4,18 @@ mod keyboard;
 mod persistence;
 mod render;
 
-use std::collections::HashMap;
-
+use buffers::Buffers;
 use gpui_kit::{
-    AppContext, Context, Entity, SharedString, Subscription, Task, Window,
+    AppContext, Context, Entity, Subscription, Window,
     component::input::{EditorState, InputEvent, Position, RangeDecorationCollection},
 };
 
-use crate::{
-    document::{Document, FileContent},
-    sidebar::Sidebar,
-    vim::Vim,
-};
-
-struct Draft {
-    text: SharedString,
-    saved: FileContent,
-}
+use crate::{sidebar::Sidebar, vim::Vim};
 
 pub struct Workspace {
     editor: Entity<EditorState>,
-    document: Document,
-    drafts: HashMap<Document, Draft>,
-    saved: FileContent,
-    modified: bool,
-    saving: bool,
-    save_again: bool,
-    save_error: Option<SharedString>,
+    buffers: Buffers,
     sidebar: Option<Entity<Sidebar>>,
-    opening: Option<Task<()>>,
     vim: Vim,
     selection: RangeDecorationCollection,
     position: Position,
@@ -43,15 +26,15 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved = FileContent::scratch();
+        let buffers = Buffers::default();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("typescript")
+                .language(buffers.document.language())
                 .line_number(true)
                 .active_line_only_when_focused(false)
                 .indent_guides(true)
                 .soft_wrap(false)
-                .default_value(saved.text.clone())
+                .default_value(buffers.saved.text.clone())
         });
 
         let selection = editor.update(cx, |state, cx| {
@@ -96,15 +79,8 @@ impl Workspace {
         Self {
             position: editor.read(cx).cursor_position(),
             editor,
-            document: Document::Scratch,
-            drafts: HashMap::new(),
-            saved,
-            modified: false,
-            saving: false,
-            save_again: false,
-            save_error: None,
+            buffers,
             sidebar: None,
-            opening: None,
             vim: Vim::default(),
             selection,
             _keyboard: keyboard,
@@ -114,7 +90,13 @@ impl Workspace {
     }
 
     fn show_sidebar(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let sidebar = cx.new(|cx| Sidebar::new(self.document.clone(), self.dirty_documents(), cx));
+        let sidebar = cx.new(|cx| {
+            Sidebar::new(
+                self.buffers.document.clone(),
+                self.buffers.dirty_documents(),
+                cx,
+            )
+        });
         if focus {
             cx.focus_view(&sidebar, window);
         }
@@ -124,7 +106,7 @@ impl Workspace {
     }
 
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.opening = None;
+        self.buffers.opening = None;
         if let Some(sidebar) = &self.sidebar {
             sidebar.update(cx, |sidebar, cx| sidebar.set_message(None, cx));
         }

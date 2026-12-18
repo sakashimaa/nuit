@@ -97,13 +97,14 @@ impl Render for Workspace {
             .sidebar
             .as_ref()
             .is_some_and(|sidebar| sidebar.focus_handle(cx).is_focused(window));
-        let name = self.document.name();
-        let typescript = self.document.language() == "typescript";
-        let note: SharedString = if let Some(error) = &self.save_error {
+        let buffers = &self.buffers;
+        let name = buffers.document.name();
+        let typescript = buffers.document.language() == "typescript";
+        let note: SharedString = if let Some(error) = &buffers.save_error {
             error.clone()
-        } else if self.saving {
+        } else if buffers.saving {
             "Saving…".into()
-        } else if self.document == Document::Scratch {
+        } else if buffers.document == Document::Scratch {
             "In memory".into()
         } else {
             "".into()
@@ -132,7 +133,7 @@ impl Render for Workspace {
                     .text_ellipsis_middle()
                     .child(name.clone()),
             )
-            .children(self.modified.then(dirty_dot));
+            .children(buffers.modified.then(dirty_dot));
 
         let editor = div()
             .flex_1()
@@ -153,7 +154,7 @@ impl Render for Workspace {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(if self.save_error.is_some() {
+                            .text_color(rgb(if buffers.save_error.is_some() {
                                 0xffa6a6
                             } else {
                                 0x9ca7ba

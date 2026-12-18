@@ -68,7 +68,7 @@ impl Workspace {
 
             cx.stop_propagation();
             window.prevent_default();
-            self.opening = None;
+            self.buffers.opening = None;
 
             match command {
                 SidebarCommand::Next | SidebarCommand::Previous => {
