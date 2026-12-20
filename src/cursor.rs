@@ -31,6 +31,7 @@ fn cell_end(text: &Rope, start: usize) -> usize {
             }
             Err(GraphemeIncomplete::PreContext(end)) => {
                 let (context, base) = text.chunk(end - 1);
+
                 cursor.provide_context(&context[..end - base], base);
             }
             Err(_) => return start,
@@ -63,15 +64,18 @@ pub fn block(editor: Entity<EditorState>, color: u32) -> impl IntoElement {
 
             let mut bounds = layout.cursor_bounds();
             let scale = window.scale_factor();
+
             bounds.origin.x = (bounds.origin.x * scale).round() / scale;
 
             let mut viewport = layout.input_bounds();
             let gutter = state.text_origin_offset().unwrap_or_default();
+
             viewport.origin.x += gutter;
             viewport.size.width -= gutter;
 
             let text = state.text();
             let start = state.cursor();
+
             let cell = text.slice(start..cell_end(text, start));
             let glyph = if cell.chars().all(char::is_whitespace) {
                 " ".into()
@@ -87,8 +91,10 @@ pub fn block(editor: Entity<EditorState>, color: u32) -> impl IntoElement {
             };
 
             let system = window.text_system();
+
             let width = system.em_layout_width(system.resolve_font(&run.font), FONT_SIZE);
             let line = system.shape_line(glyph.into(), FONT_SIZE, &[run], None);
+
             bounds.size.width = width.max(line.width);
 
             let clip = viewport.intersect(&bounds);

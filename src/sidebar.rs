@@ -70,10 +70,12 @@ impl Sidebar {
 
         let load = cx.spawn(async move |this, cx| {
             let result = read.await;
+
             let _ = this.update(cx, |sidebar, cx| {
                 sidebar.listing = Some(result.map(|(mut tree, active)| {
                     tree.include_drafts(&sidebar.dirty);
                     tree.select_file(&active);
+
                     if tree.len() > 0 {
                         sidebar
                             .scroll
@@ -113,6 +115,7 @@ impl Sidebar {
     pub fn activate_selected(&mut self, cx: &mut Context<Self>) -> Option<Document> {
         let tree = self.listing.as_mut()?.as_mut().ok()?;
         let row = tree.row(tree.selected)?;
+
         let (path, expanded) = match &row.kind {
             Kind::File(document) => return Some(document.clone()),
             Kind::Folder { path, expanded } => (path, *expanded),
@@ -123,10 +126,13 @@ impl Sidebar {
 
         if expanded {
             self.loading.retain(|dir, _| !dir.starts_with(path));
+
             tree.collapse_selected();
             tree.include_drafts(&self.dirty);
+
             self.scroll
                 .scroll_to_item(tree.selected, ScrollStrategy::Nearest);
+
             return None;
         }
 
@@ -137,17 +143,22 @@ impl Sidebar {
 
         let dir = path.clone();
         let depth = row.depth + 1;
+
         let read = cx.background_spawn(async move {
             let result = read_children(&dir, depth);
             (dir, result)
         });
+
         let task = cx.spawn(async move |this, cx| {
             let (dir, result) = read.await;
+
             let _ = this.update(cx, |sidebar, cx| {
                 sidebar.loading.remove(&dir);
+
                 let Some(Ok(tree)) = &mut sidebar.listing else {
                     return;
                 };
+
                 let Some(index) = tree.folder_index(&dir) else {
                     return;
                 };

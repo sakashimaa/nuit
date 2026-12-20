@@ -43,6 +43,7 @@ impl Document {
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or_default();
+
         if ["ts", "mts", "cts"]
             .iter()
             .any(|ts| ext.eq_ignore_ascii_case(ts))
@@ -84,16 +85,19 @@ impl FileContent {
         }
 
         let normalized = normalize(&text);
+
         if self.crlf && normalized.contains('\n') {
             file.write_all(normalized.replace('\n', "\r\n").as_bytes())?;
         } else {
             file.write_all(normalized.as_bytes())?;
         }
+
         file.as_file().sync_all()?;
 
         /* A draft may have been in memory while another editor changed the file. */
         if !save_as {
             let disk = decode(fs::read(path)?)?;
+
             if disk.bom != self.bom
                 || (disk.text.contains('\n') && disk.crlf != self.crlf)
                 || disk.text.as_str() != normalize(&self.text)
@@ -104,6 +108,7 @@ impl FileContent {
 
         if path.try_exists()? {
             let permissions = fs::metadata(path)?.permissions();
+
             if permissions.readonly() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -115,6 +120,7 @@ impl FileContent {
         }
 
         file.persist(path)?;
+
         Ok(Self {
             text: text.into(),
             ..self.clone()
@@ -137,6 +143,7 @@ fn decode(bytes: Vec<u8>) -> io::Result<FileContent> {
 
     let text = String::from_utf8(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Expected UTF-8 text"))?;
+
     let bom = text.starts_with('\u{feff}');
     let crlf = text.contains("\r\n");
     let text = if bom || crlf {
